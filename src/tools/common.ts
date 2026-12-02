@@ -62,7 +62,8 @@ export type ToolBase =
   // element editing through the bridge app in the Canva editor
   | 'editor-status'
   | 'read-page'
-  | 'edit-page';
+  | 'edit-page'
+  | 'edit-designs';
 
 /** The registered (prefixed) name of a tool. Use it everywhere a tool is mentioned to the model. */
 export function toolName(prefix: string, base: ToolBase): string {

@@ -20,7 +20,7 @@ async function toolNames(env) {
 test('defaults to the canva_local_ prefix', async () => {
   const { names } = await toolNames({});
   assert.ok(names.every((n) => n.startsWith('canva_local_')), names.join(', '));
-  assert.equal(names.length, 39);
+  assert.equal(names.length, 40);
   assert.ok(names.every((n) => /^[A-Za-z0-9_-]{1,64}$/.test(n)), 'every name fits MCP tool-name rules');
 });
 

@@ -48,6 +48,8 @@ async function loadSecret(file: string): Promise<string> {
 class RelayClient {
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  /** The owner's OWNER_FEATURES, once asked; empty for builds from before features. */
+  ownerFeatures?: string[];
 
   private constructor(
     private ws: WebSocket,
@@ -187,18 +189,36 @@ export class BridgeHost {
     this.retryTimer.unref();
   }
 
-  async request<T>(method: BridgeMethod, params: unknown, timeoutMs: number): Promise<T> {
+  /**
+   * Send a request to the connected editor: the one with `designId` open, or without it the most
+   * recently connected one.
+   */
+  async request<T>(method: BridgeMethod, params: unknown, timeoutMs: number, designId?: string): Promise<T> {
     await this.settle();
-    if (this.server) return this.server.request<T>(method, params, timeoutMs);
-    if (this.relay) return this.relay.call<T>({ type: 'relay', op: 'request', method, params, timeoutMs }, timeoutMs);
+    if (this.server) return this.server.request<T>(method, params, timeoutMs, designId);
+    const relay = this.relay;
+    if (relay) {
+      if (designId) {
+        // An older owner would ignore designId and use its most recent editor, which may hold another design.
+        relay.ownerFeatures ??= (await relay.call<OwnerStatus>({ type: 'relay', op: 'status' }, 5000)).features ?? [];
+        if (!relay.ownerFeatures.includes('designs')) {
+          throw new Error(
+            'The canva-mcp instance that owns the bridge port is an older build that cannot pick a design by ID, so the request was not sent. ' +
+              'Restart the Claude session that started it (or that canva-mcp process) to update it, or leave out designId to use the most recently connected editor.',
+          );
+        }
+      }
+      return relay.call<T>({ type: 'relay', op: 'request', method, params, timeoutMs, designId }, timeoutMs);
+    }
     throw new Error(this.problem ?? 'The canva-mcp bridge is not running.');
   }
 
   async status(): Promise<BridgeStatus> {
     await this.settle();
-    if (this.server) return { mode: 'owner', ...this.server.status() };
+    if (this.server) return { mode: 'owner', ...(await this.server.describe()) };
     if (this.relay) {
-      const owner = await this.relay.call<OwnerStatus>({ type: 'relay', op: 'status' }, 5000);
+      const owner = await this.relay.call<OwnerStatus>({ type: 'relay', op: 'status' }, 10_000);
+      this.relay.ownerFeatures = owner.features ?? [];
       return { mode: 'relay', via: this.relay.url, ...owner };
     }
     return { mode: 'unavailable', problem: this.problem ?? 'The canva-mcp bridge is not running.' };

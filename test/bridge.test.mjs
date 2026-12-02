@@ -8,7 +8,7 @@ import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { WebSocket } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
 import { createHandlers } from '../bridge-app/src/editor.ts';
 import { convertSvg } from '../scripts/svg2canva.mjs';
 import { ensureCert } from '../dist/bridge/cert.js';
@@ -416,6 +416,167 @@ describe('editing through the bridge', () => {
   });
 });
 
+describe('several designs open at once', () => {
+  const LAUNCH = { id: 'DAFAKE123', title: 'Launch deck' };
+  const BRAND = { id: 'DABRAND456', title: 'Brand kit' };
+  let host;
+  let opts;
+  let call;
+  let launch;
+  let brand;
+  let apps = [];
+  /** edit_page calls as they ran in each editor: [design, start, end]. */
+  const runs = [];
+
+  /** The app's handlers, with edit_page slowed down and timed so overlap can be seen. */
+  const timed = (fake, design) => {
+    const handlers = createHandlers(fake.sdk);
+    return {
+      ...handlers,
+      edit_page: async (params) => {
+        const start = Date.now();
+        await new Promise((r) => setTimeout(r, 300));
+        try {
+          return await handlers.edit_page(params);
+        } finally {
+          runs.push([design.id, start, Date.now()]);
+        }
+      },
+    };
+  };
+  const text = (fake, i = 1) => fake.pages[0].elements.items[i].text.readPlaintext().trimEnd();
+
+  before(async () => {
+    opts = await hostOptions();
+    host = new BridgeHost(opts);
+    await host.start();
+    call = await mcp(host);
+    launch = createFakeEditor(LAUNCH);
+    brand = createFakeEditor(BRAND);
+    // The brand kit connects last, so it is the default editor.
+    apps.push(await connectApp(opts.port, timed(launch, LAUNCH)));
+    apps.push(await connectApp(opts.port, timed(brand, BRAND)));
+  });
+
+  after(async () => {
+    for (const app of apps) app.close();
+    await host.stop();
+  });
+
+  test('editor-status lists every open design and describes the one asked for', async () => {
+    const res = await call('editor-status');
+    assert.equal(res.isError, undefined, res.text);
+    assert.deepEqual(
+      res.data.openDesigns.map((d) => [d.designId, d.title, d.current]).sort(),
+      [
+        ['DABRAND456', 'Brand kit', true],
+        ['DAFAKE123', 'Launch deck', false],
+      ],
+    );
+    assert.equal(res.data.design.designId, 'DABRAND456', 'without designId: the most recently connected editor');
+    assert.match(res.data.next, /2 designs are open .* pass designId/i);
+    const picked = await call('editor-status', { designId: 'https://www.canva.com/design/DAFAKE123/sometoken/edit' });
+    assert.equal(picked.data.design.designId, 'DAFAKE123');
+    assert.equal(picked.data.design.title, 'Launch deck');
+    assert.equal(picked.data.next, undefined);
+  });
+
+  test('read-page and edit-page go to the editor with that design open', async () => {
+    const res = await call('edit-page', { designId: 'DAFAKE123', operations: [{ op: 'set_text', element: '1', text: 'Launch, edited' }] });
+    assert.equal(res.isError, undefined, res.text);
+    assert.equal(text(launch), 'Launch, edited');
+    assert.equal(text(brand), 'Q3 Launch Plan', 'the other design is untouched');
+    const read = await call('read-page', { designId: 'DAFAKE123' });
+    assert.equal(read.data.elements[1].text, 'Launch, edited');
+    const fallback = await call('read-page');
+    assert.equal(fallback.data.elements[1].text, 'Q3 Launch Plan', 'without designId: the most recently connected editor');
+  });
+
+  test('a design that is not open is refused with the list of open designs', async () => {
+    const res = await call('edit-page', { designId: 'DANOTOPEN9', operations: [{ op: 'set_background', color: '#000000' }] });
+    assert.equal(res.isError, true);
+    assert.match(res.text, /No connected Canva editor has design DANOTOPEN9 open/);
+    assert.match(res.text, /"Launch deck" \(DAFAKE123\)/);
+    assert.match(res.text, /"Brand kit" \(DABRAND456\)/);
+    const status = await call('editor-status', { designId: 'DANOTOPEN9' });
+    assert.match(status.data.next, /No connected Canva editor has design DANOTOPEN9 open/);
+  });
+
+  test('edit-designs edits different designs at the same time and the same design in order', async () => {
+    runs.length = 0;
+    const launchSyncs = launch.syncs();
+    const res = await call('edit-designs', {
+      edits: [
+        { designId: 'DAFAKE123', operations: [{ op: 'set_text', element: '1', text: 'Launch one' }] },
+        { designId: 'https://www.canva.com/design/DABRAND456/tok/view', operations: [{ op: 'set_text', element: '1', text: 'Brand one' }] },
+        { designId: 'DAFAKE123', operations: [{ op: 'set_text', element: '1', text: 'Launch two' }] },
+        { designId: 'DABRAND456', operations: [{ op: 'set_text', element: '1', key: 'deadbeef', text: 'stale' }] },
+        { designId: 'DANOTOPEN9', operations: [{ op: 'set_background', color: '#000000' }] },
+      ],
+    });
+    assert.equal(res.isError, undefined, res.text);
+    const out = res.data;
+    assert.deepEqual([out.ok, out.failed, out.designs], [3, 2, 3]);
+    assert.deepEqual(
+      out.results.map((r) => [r.index, r.designId, r.ok]),
+      [
+        [1, 'DAFAKE123', true],
+        [2, 'DABRAND456', true],
+        [3, 'DAFAKE123', true],
+        [4, 'DABRAND456', false],
+        [5, 'DANOTOPEN9', false],
+      ],
+    );
+    assert.equal(out.results[0].title, 'Launch deck');
+    assert.equal(out.results[0].result.saved, true);
+    assert.match(out.results[3].error, /changed since/i);
+    assert.match(out.results[4].error, /No connected Canva editor has design DANOTOPEN9 open/);
+    assert.ok(out.results[0].ms >= 290, `edit 1 took ${out.results[0].ms}ms`);
+    // Both edits on the launch deck ran, in order; the failed brand edit stopped nothing.
+    assert.equal(text(launch), 'Launch two');
+    assert.equal(launch.syncs(), launchSyncs + 2);
+    assert.equal(text(brand), 'Brand one');
+
+    const [l1, l2] = runs.filter((r) => r[0] === 'DAFAKE123');
+    const [b1] = runs.filter((r) => r[0] === 'DABRAND456');
+    assert.ok(l1[1] < b1[2] && b1[1] < l1[2], 'edits to different designs overlap in time');
+    assert.ok(l2[1] >= l1[2], 'the second launch deck edit starts after the first ends');
+    assert.ok(out.ms < 850, `took ${out.ms}ms; one after another it takes at least 900ms`);
+  });
+
+  test('a relaying instance routes by design too', async () => {
+    const second = new BridgeHost(opts);
+    await second.start();
+    try {
+      const relayCall = await mcp(second);
+      const status = await relayCall('editor-status');
+      assert.equal(status.data.bridge.mode, 'relay');
+      assert.equal(status.data.openDesigns.length, 2);
+      const read = await relayCall('read-page', { designId: 'DABRAND456' });
+      assert.equal(read.data.elements[1].text, 'Brand one');
+      const batch = await relayCall('edit-designs', {
+        edits: [
+          { designId: 'DAFAKE123', operations: [{ op: 'set_text', element: '1', text: 'Relayed launch' }] },
+          { designId: 'DABRAND456', operations: [{ op: 'set_text', element: '1', text: 'Relayed brand' }] },
+        ],
+      });
+      assert.equal(batch.data.ok, 2, batch.text);
+      assert.equal(text(launch), 'Relayed launch');
+      assert.equal(text(brand), 'Relayed brand');
+    } finally {
+      await second.stop();
+    }
+  });
+
+  test('an editor that connects later is found by its design ID', async () => {
+    const extra = createFakeEditor({ id: 'DALATE789', title: 'Late deck' });
+    apps.push(await connectApp(opts.port, createHandlers(extra.sdk)));
+    const read = await call('read-page', { designId: 'DALATE789' });
+    assert.equal(read.isError, undefined, read.text);
+    assert.equal(read.data.elements[1].text, 'Q3 Launch Plan');
+  });
+});
+
 describe('several canva-mcp instances', () => {
   test('a second instance relays through the first, and takes over when it exits', async () => {
     const opts = await hostOptions();
@@ -488,6 +649,36 @@ describe('several canva-mcp instances', () => {
     await assert.rejects(host.request('ping', undefined, 1000), /in use/);
     await host.stop();
     await new Promise((r) => squatter.close(r));
+  });
+
+  test('a relay will not send a design ID through an owner from an older build', async () => {
+    // An owner from before design routing: answers status without features and serves any request.
+    const opts = await hostOptions();
+    const served = [];
+    const wss = new WebSocketServer({ noServer: true });
+    const owner = http.createServer();
+    owner.on('upgrade', (req, socket, head) =>
+      wss.handleUpgrade(req, socket, head, (ws) =>
+        ws.on('message', (data) => {
+          const msg = JSON.parse(String(data));
+          served.push(msg);
+          const result = msg.op === 'status' ? { listening: [], appBundle: { served: false }, originPinned: null, apps: [] } : { pong: true };
+          ws.send(JSON.stringify({ type: 'relay-result', id: msg.id, ok: true, result }));
+        }),
+      ),
+    );
+    await new Promise((r) => owner.listen(opts.port, '127.0.0.1', r));
+    const host = new BridgeHost(opts);
+    await host.start();
+    try {
+      await assert.rejects(host.request('ping', undefined, 1000, 'DAFAKE123'), /older build that cannot pick a design by ID/);
+      assert.ok(!served.some((m) => m.op === 'request'), 'nothing was sent to a possibly wrong editor');
+      assert.deepEqual(await host.request('ping', undefined, 1000), { pong: true }, 'requests without designId still go through');
+    } finally {
+      await host.stop();
+      wss.close();
+      await new Promise((r) => owner.close(r));
+    }
   });
 
   test('requests explain what to do when no editor or an old app is connected', async () => {

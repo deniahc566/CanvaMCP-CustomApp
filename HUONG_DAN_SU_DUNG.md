@@ -81,6 +81,7 @@ Một số chi tiết quan trọng:
 - **Tất cả hoặc không có gì.** Một batch chỉ được lưu khi mọi thao tác thành công. Batch lỗi không để lại thay đổi nào. Mỗi batch đã lưu có thể hoàn tác trong editor bằng **Ctrl+Z**.
 - **`dryRun`.** Chạy thử batch trong phiên nháp và trả kết quả mà không lưu.
 - **Nhiều phiên Claude.** Phiên canva-mcp đầu tiên giữ các cổng ("owner"). Các phiên sau kết nối vào owner và chuyển tiếp yêu cầu qua nó ("relay"), xác thực bằng một bí mật chung trong `~/.canva-mcp/bridge-secret`. Khi owner thoát, phiên kế tiếp tự lên thay, và panel app tự kết nối lại.
+- **Nhiều thiết kế cùng lúc.** Mở mỗi thiết kế trong một tab riêng và mở panel app trong từng tab. Mỗi tab là một kết nối riêng, và canva-mcp hỏi từng kết nối xem nó đang mở thiết kế nào. Truyền `designId` (ID hoặc link canva.com) cho `editor-status`, `read-page`, `edit-page` để chọn thiết kế; không truyền thì dùng editor kết nối gần nhất. `edit-designs` sửa nhiều thiết kế song song (mục 5).
 - **Tốc độ.** Thao tác chạy ngay trong trình duyệt, không chịu rate limit theo gói Canva. Đo được khoảng 3 ms mỗi vòng ping và khoảng 130 ms cho một lần chèn rồi sửa chữ (xem [SPIKE.md](SPIKE.md)).
 
 ---
@@ -226,6 +227,7 @@ Bạn ra lệnh cho Claude bằng ngôn ngữ tự nhiên; Claude tự chọn c�
 | "Nhập file slides.pptx này vào Canva" | `import-design-from-file` |
 | "Tạo thư mục 'Dự án 2026' và chuyển 3 thiết kế này vào" | `create-folder`, `move-item-to-folder` |
 | "Đổi tiêu đề trang 2 thành ..." | `editor-status` → `read-page` → `edit-page` |
+| "Đổi màu nền trang 1 của cả 3 thiết kế đang mở" | `editor-status` → `read-page` (mỗi thiết kế) → `edit-designs` |
 | "Thêm 2 trang trống sau trang 5" | `create-design` + `merge-designs` |
 
 ### Quy trình sửa nội dung trang
@@ -239,7 +241,8 @@ Bạn ra lệnh cho Claude bằng ngôn ngữ tự nhiên; Claude tự chọn c�
 Mẹo:
 
 - Nếu bạn vừa tự sửa tay trong Canva, hãy để Claude **đọc lại trang** trước khi sửa tiếp. Key của phần tử thay đổi sau mỗi lần lưu.
-- Đừng để Claude gọi `read-page`/`edit-page` song song. Editor chỉ cho mở một phiên chỉnh sửa tại một thời điểm.
+- Đừng để Claude gọi `read-page`/`edit-page` song song trên **cùng một thiết kế**. Mỗi editor chỉ cho mở một phiên chỉnh sửa tại một thời điểm.
+- **Sửa nhiều thiết kế cùng lúc:** mở mỗi thiết kế trong một tab riêng, mở panel **canva-mcp bridge** trong từng tab. `editor-status` liệt kê các thiết kế đang mở trong `openDesigns`. Sau đó Claude truyền `designId` cho `read-page`/`edit-page`, hoặc gọi `edit-designs` một lần cho nhiều thiết kế.
 
 ### Thêm, xóa, sắp xếp trang
 
@@ -346,9 +349,10 @@ Tên công cụ dưới đây bỏ tiền tố `canva_local_`. Cột **Chính th
 
 | Công cụ | Chức năng |
 | --- | --- |
-| `editor-status` | Có editor nào đang kết nối không, thiết kế nào (kèm ID) và trang nào đang mở, danh sách trang, và gợi ý bước tiếp theo khi có trục trặc. |
-| `read-page` | Phần tử của trang đang mở (hoặc trang *n*): chữ và định dạng, hình chữ nhật, shape, nhóm, embed, vị trí, kích thước, màu, trạng thái khóa. Mỗi phần tử có `path` và `key`. |
-| `edit-page` | Một batch tối đa 100 thao tác, tất cả-hoặc-không. Có `dryRun`. |
+| `editor-status` | Có editor nào đang kết nối không, mỗi editor đang mở thiết kế nào (`openDesigns`, kèm ID), trang đang mở và danh sách trang của một thiết kế (theo `designId`, hoặc editor kết nối gần nhất), và gợi ý bước tiếp theo khi có trục trặc. |
+| `read-page` | Phần tử của trang đang mở (hoặc trang *n*): chữ và định dạng, hình chữ nhật, shape, nhóm, embed, vị trí, kích thước, màu, trạng thái khóa. Mỗi phần tử có `path` và `key`. `designId` chọn thiết kế khi đang mở nhiều thiết kế. |
+| `edit-page` | Một batch tối đa 100 thao tác, tất cả-hoặc-không. Có `dryRun`. `designId` chọn thiết kế khi đang mở nhiều thiết kế. |
+| `edit-designs` | Sửa nhiều thiết kế đang mở trong một lần gọi: tối đa 20 mục `{ designId, page?, operations, dryRun? }`, thao tác giống `edit-page`. Các thiết kế khác nhau chạy song song; các mục cùng một thiết kế chạy lần lượt theo thứ tự. Mỗi mục là tất cả-hoặc-không riêng; một mục lỗi không làm dừng hay hoàn tác các mục khác. Kết quả của từng mục: `ok`, ID và tên thiết kế, thời gian chạy (`ms`), kết quả hoặc lỗi. |
 
 Các thao tác của `edit-page`:
 
@@ -412,7 +416,9 @@ Server chính thức dùng các API nội bộ của Canva mà Connect API công
 - **Key đổi sau mỗi lần lưu**, kể cả khi chỉ đổi định dạng. Đọc lại trang trước các lần sửa có `key`, hoặc bỏ `key`.
 - **Path tham chiếu trang trước batch.** Phần tử vừa chèn trong batch chưa thể được nhắm tới cho đến lần đọc sau.
 - **Chiều cao chữ vừa chèn** báo là 100 cho đến khi đọc lại trang. Chiều cao thật xuất hiện ở lần đọc/sửa sau.
-- **Một phiên chỉnh sửa tại một thời điểm.** Gọi `read-page`/`edit-page` song song sẽ lỗi "a session is already open".
+- **Một phiên chỉnh sửa tại một thời điểm trên mỗi editor.** Gọi `read-page`/`edit-page` song song trên cùng một thiết kế sẽ lỗi "a session is already open". Các thiết kế mở ở các tab khác nhau là các editor riêng, nên `edit-designs` chạy chúng song song, còn các mục cùng một thiết kế thì chạy lần lượt.
+- **Mỗi tab chỉ là một thiết kế.** Muốn sửa thiết kế nào thì thiết kế đó phải đang mở, kèm panel app, trong một tab. Thiết kế chưa mở báo lỗi kèm danh sách các thiết kế đang mở.
+- **Phiên relay chọn thiết kế theo ID chỉ khi owner cũng là bản mới.** Nếu owner là canva-mcp bản cũ, yêu cầu có `designId` bị từ chối (thay vì gửi nhầm sang editor kết nối gần nhất). Khởi động lại phiên Claude đang giữ cổng để cập nhật.
 - **`group` rất lớn** (khoảng 70 phần tử) đôi khi báo `internal_error` nhưng vẫn được áp dụng. Đọc lại trang trước khi thử lại.
 - **Trang sao chép từ cùng thiết kế** có thể có thứ tự phần tử khác trang gốc, nên `path` khác. Đọc trang bản sao trước khi sửa.
 - **Chứng chỉ tự ký** (khi dùng upload bundle) phải được chấp nhận lại mỗi phiên trình duyệt, trừ khi dùng mkcert.
@@ -448,6 +454,8 @@ Mỗi mục sau in ra một ghi chú khi gặp:
 | "The bridge app … is an older version" | Bấm biểu tượng tải lại ở đầu panel app. Với upload bundle, upload lại `bridge-app/dist/app.js`. |
 | "Port 3860 is in use by a program that isn't a canva-mcp bridge" | Dừng chương trình đang giữ cổng. `editor-status` hiển thị thông báo này. |
 | "changed since it was read" | Phần tử đã đổi sau `read-page` (có thể do bạn sửa tay). Đọc lại trang và thử lại. |
+| "No connected Canva editor has design … open" | Thiết kế đó chưa mở, hoặc tab của nó chưa mở panel app. Mở thiết kế trong Chrome/Edge và mở panel **canva-mcp bridge** trong tab đó. Thông báo có liệt kê các thiết kế đang mở. |
+| "… an older build that cannot pick a design by ID" | canva-mcp của một phiên Claude khác (bản cũ) đang giữ cổng bridge. Khởi động lại phiên đó để cập nhật, hoặc bỏ `designId` để dùng editor kết nối gần nhất. |
 | "a session is already open" | Có lời gọi bridge khác đang chạy. Chờ nó xong, đọc lại trang, rồi thử lại. |
 
 ---
