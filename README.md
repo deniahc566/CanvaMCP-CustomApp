@@ -66,9 +66,10 @@ Names below are shown without the `canva_local_` prefix. "Official" marks tools 
 | `get-design-dataset` | ✓ | `GET /v1/designs/{id}/dataset` | The same for a design. |
 | `autofill-design` | ✓ | `POST /v1/autofills` | Fill text, image, video, chart or sheet fields: new design from a template or design, or update in place. *Pro, Teams or Enterprise.* |
 | `publish-brand-template` | ✓ | `POST /v1/brand-templates` | Publish a design as a brand template. *Preview API; add the `brandtemplate:content:write` scope.* |
-| `editor-status` | | bridge | Whether a Canva editor is connected, which design (with its ID) and page is open, and the page list. |
-| `read-page` | | bridge | Elements of the open page (or page *n*): text and formatting, rectangles, shapes, groups, embeds, positions, colors. Each has a `path` and a `key`. |
-| `edit-page` | | bridge | A batch of edits, all-or-nothing: set/replace/format text, move/rotate/fade, fill and outline colors, background, reorder, delete, group/ungroup, insert text/rectangles/shapes/images/embeds. `insert_image` uploads a local file or https URL to your Canva uploads and places it as its own element. `dryRun` previews. |
+| `editor-status` | | bridge | Whether Canva editors are connected, which design each has open (`openDesigns`, with IDs), and the open page and page list of one design (`designId`, or the most recently connected editor). |
+| `read-page` | | bridge | Elements of the open page (or page *n*): text and formatting, rectangles, shapes, groups, embeds, positions, colors. Each has a `path` and a `key`. `designId` picks the design when several are open. |
+| `edit-page` | | bridge | A batch of edits, all-or-nothing: set/replace/format text, move/rotate/fade, fill and outline colors, background, reorder, delete, group/ungroup, insert text/rectangles/shapes/images/embeds. `insert_image` uploads a local file or https URL to your Canva uploads and places it as its own element. `dryRun` previews. `designId` picks the design when several are open. |
+| `edit-designs` | | bridge | `edit-page` batches for several open designs at once: up to 20 edits of `{ designId, page?, operations, dryRun? }`. Different designs run in parallel, edits of the same design in order. Each edit is all-or-nothing on its own; one failing does not stop the others. Returns per edit: ok, design ID and title, time taken, and the result or error. |
 
 ### Differences from the official server
 
@@ -86,6 +87,7 @@ Canva's REST API works on whole designs. To change what's *on* a page, canva-mcp
 - **Only your app:** only your app's origin (`CANVA_BRIDGE_APP_ORIGIN`) may connect. Other websites, and other Canva apps, are refused.
 - **All-or-nothing:** a batch is saved only after every operation succeeded. A failed batch leaves the design untouched, and every saved batch can be undone in the editor with Ctrl+Z.
 - **Several Claude sessions:** the first canva-mcp instance owns the ports and the others relay through it. When it exits, the next one takes over, and the app panel reconnects by itself.
+- **Several designs at once:** open each design in its own tab with the app's panel open; each tab is its own connection, and canva-mcp asks each one which design it has open. `editor-status` lists them under `openDesigns`. Pass `designId` (the ID or a canva.com link) to `read-page`, `edit-page` and `editor-status` to pick a design; without it they use the most recently connected editor. A design that isn't open fails with the list of designs that are. `edit-designs` runs batches for several designs in parallel; batches for the same design still run one after another, because each editor allows one editing session at a time. A relaying instance can name a design only when the owner is from this build too; with an older owner, requests that name a design are refused rather than sent to whichever editor connected last.
 - **Limits of Canva's API:**
   - Existing elements can't be resized; change font size, or delete and re-insert.
   - Existing images can't be swapped, and a page background can't be set to an image. `insert_image` adds a new image as its own element.
@@ -267,6 +269,8 @@ Commands: `node dist/index.js login | logout | status`. `logout` revokes the ref
 - **"The bridge app … is an older version"**: click the reload icon at the top of the app panel.
 - **"Port 3860 is in use by a program that isn't a canva-mcp bridge"**: stop whatever holds the port. `editor-status` shows the message.
 - **"changed since it was read"**: the element moved or its text changed after `read-page` (maybe you edited it). Read the page again and retry.
+- **"No connected Canva editor has design … open"**: open that design in Chrome or Edge and open the bridge app's panel in that tab. The message lists the designs that are open.
+- **"… an older build that cannot pick a design by ID"**: another Claude session's canva-mcp, from before design routing, owns the bridge port. Restart that session to update it.
 
 ## Development
 
@@ -276,7 +280,7 @@ npm test
 
 The tests build the server and run against local stand-ins:
 - **REST and OAuth** (`test/mock-canva.mjs`): the PKCE login, refresh-token rotation (including two processes refreshing at once), 401 retry, job polling and `get-job` hand-off, uploads, exports with downloads, and tool naming.
-- **The editor** (`test/fake-editor.mjs`): the bridge app's real handlers run against a fake editor. These tests cover every edit operation, all-or-nothing batches and stale keys, origin pinning, the bundle server, relaying between instances with takeover, and a port taken by another program.
+- **The editor** (`test/fake-editor.mjs`): the bridge app's real handlers run against a fake editor. These tests cover every edit operation, all-or-nothing batches and stale keys, origin pinning, the bundle server, relaying between instances with takeover, and a port taken by another program. Two fake editors with different design IDs cover routing by `designId`, the list of open designs in errors, `edit-designs` (different designs overlap in time, the same design keeps its order, one failure doesn't stop the rest), routing through a relay, and refusing to route through an owner from an older build.
 - **svg2canva** (`test/svg2canva.test.mjs`): page mappings, slide order, and converting a sample slide (`test/svg-sample.mjs`), whose operations must also pass `edit-page` against the fake editor.
 
 `npm run build` also builds the bridge app (`bridge-app/`, bundled with esbuild into `bridge-app/dist/app.js`). `npm install` installs its dependencies.

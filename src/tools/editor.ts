@@ -2,10 +2,15 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import type { BridgeHost } from '../bridge/host.js';
 import type { DesignContext, EditOperation, EditPageResult, ImageMimeType, PageContent } from '../bridge/protocol.js';
+import { designId as parseDesignId } from '../canva/ids.js';
 import { normalizeShapePath } from '../canva/shape-path.js';
 import { errorMessage } from '../util.js';
 import { guarded, json, toolName, type ToolDeps } from './common.js';
+
+/** Design edits one edit-designs call can carry. */
+export const MAX_DESIGN_EDITS = 20;
 
 const color = z
   .string()
@@ -188,24 +193,66 @@ export function registerEditorTools(server: McpServer, deps: ToolDeps) {
     if (!bridge) throw new Error('The editing bridge isn\'t running in this server (CANVA_BRIDGE=off).');
     return bridge;
   };
+  const designParam = z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      'The design to use: its ID or canva.com design link. It must be open in a connected editor. ' +
+        'Omit to use the most recently connected editor; pass it whenever several designs are open.',
+    );
+  const designOf = (input: string | undefined) => (input === undefined ? undefined : parseDesignId(input));
+
+  /** One edit-page call: images resolved, old-app failures explained. */
+  async function editPage(b: BridgeHost, args: { page?: number; operations: ToolOperation[]; dryRun?: boolean }, designId?: string): Promise<EditPageResult> {
+    const operations = await Promise.all(args.operations.map(resolveImage));
+    // Uploads happen before the page opens and can take a while each.
+    const uploads = operations.filter((o) => o.op === 'insert_image').length;
+    const params = { page: args.page, operations, dryRun: args.dryRun };
+    const result = await b
+      .request<EditPageResult>('edit_page', params, Math.max(timeout, 45_000 + (args.dryRun ? 0 : uploads * 30_000)), designId)
+      .catch((err) => {
+        // Bridge apps built before the fix save while the page is still open, which Canva refuses.
+        if (/a page is open/i.test(errorMessage(err))) {
+          throw new Error(
+            `${errorMessage(err)} The bridge app running in Canva is an old build that can only save the page on screen. ` +
+              'If it is an uploaded bundle (it connects over wss://), upload bridge-app/dist/app.js again in the Developer Portal; with a Development URL, reload the app panel. ' +
+              'Until then, leave out page to edit the page open in the editor.',
+          );
+        }
+        throw err;
+      });
+    // Apps built before insert_image skip operations they don't know without a word.
+    if (result.applied.some((a) => a.op === 'insert_image' && !a.detail)) {
+      throw new Error(
+        'The bridge app running in Canva is an old build without insert_image, so no image was placed (other operations in the batch were saved). ' +
+          'Upload bridge-app/dist/app.js again in the Developer Portal (or reload the panel when using the Development URL), reload the Canva tab, and reopen the app.',
+      );
+    }
+    return result;
+  }
 
   server.registerTool(
     n('editor-status'),
     {
       title: 'Editor status',
       description:
-        'Shows whether a Canva editor is connected through the canva-mcp bridge app, which design and page it has open (with the design ID for the REST tools), ' +
-        `and the list of pages. Call this before ${n('read-page')}/${n('edit-page')}, or when they fail.`,
-      inputSchema: {},
+        'Shows whether Canva editors are connected through the canva-mcp bridge app, which design each has open (with the design ID for the REST tools and for designId), ' +
+        `and the pages of one design: the one named by designId, or the most recently connected. Call this before ${n('read-page')}/${n('edit-page')}, or when they fail.`,
+      inputSchema: { designId: designParam },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    guarded(async () => {
+    guarded(async (args) => {
       const b = requireBridge();
+      const id = designOf(args.designId);
       const status = await b.status();
       let design: DesignContext | { error: string } | undefined;
-      if (status.mode !== 'unavailable' && status.apps.some((a) => a.current)) {
-        design = await b.request<DesignContext>('get_context', undefined, timeout).catch((err) => ({ error: errorMessage(err) }));
+      if (status.mode !== 'unavailable' && (id ? status.apps.length : status.apps.some((a) => a.current))) {
+        design = await b.request<DesignContext>('get_context', undefined, timeout, id).catch((err) => ({ error: errorMessage(err) }));
       }
+      const designs = status.mode === 'unavailable' ? [] : status.apps.filter((a) => !a.outdated);
+      const distinct = new Set(designs.map((a) => a.designId ?? a.connectedAt));
+      const current = designs.find((a) => a.current);
       const next =
         status.mode === 'unavailable'
           ? status.problem
@@ -213,10 +260,15 @@ export function registerEditorTools(server: McpServer, deps: ToolDeps) {
             ? `No editor connected, and the browser rejected the bridge's local certificate ${status.tlsRejected.count} time(s). Ask the user to open https://localhost:${deps.config.bridge.tlsPort} once and accept it (Advanced -> Continue), then return to Canva.`
             : !status.apps.length
               ? 'No editor connected. Ask the user to open the design in Chrome or Edge and open the "canva-mcp bridge" app (Apps panel, or Preview in the Developer Portal).'
-            : status.apps.every((a) => a.outdated)
-              ? 'The connected app is an older version: ask the user to click the reload icon at the top of the app panel.'
-              : undefined;
-      return { content: [json({ bridge: status, design, next })] };
+              : status.apps.every((a) => a.outdated)
+                ? 'The connected app is an older version: ask the user to click the reload icon at the top of the app panel.'
+                : design && 'error' in design
+                  ? design.error
+                  : distinct.size > 1 && !id
+                    ? `${distinct.size} designs are open (openDesigns). Pass designId to ${n('read-page')} and ${n('edit-page')} to pick one; without it they use the most recently connected editor${current?.designId ? ` (${current.designId})` : ''}. ${n('edit-designs')} edits several at once.`
+                    : undefined;
+      const openDesigns = designs.map((a) => ({ designId: a.designId, title: a.designTitle, current: a.current }));
+      return { content: [json({ bridge: status, openDesigns, design, next })] };
     }),
   );
 
@@ -225,18 +277,20 @@ export function registerEditorTools(server: McpServer, deps: ToolDeps) {
     {
       title: 'Read page',
       description:
-        'Reads the elements of a page in the design open in the connected Canva editor: text (with optional formatting), rectangles, shapes, groups and embeds, ' +
+        'Reads the elements of a page in a design open in a connected Canva editor: text (with optional formatting), rectangles, shapes, groups and embeds, ' +
         'with their position, size, rotation, colors and lock state, plus the page size and background. ' +
         `Each element has a path (its address for ${n('edit-page')}) and a key (pass it back so edits fail safely if the element changed). ` +
-        'Images show up as rectangles or shapes with a media fill. Docs and whiteboards are reported as unsupported pages.',
+        'Images show up as rectangles or shapes with a media fill. Docs and whiteboards are reported as unsupported pages. ' +
+        'With several designs open, pass designId.',
       inputSchema: {
+        designId: designParam,
         page: z.number().int().min(1).optional().describe('1-based page number. Omit for the page open in the editor.'),
         formatting: z.boolean().optional().describe('Include per-run text formatting (weight, size, color...). Off by default to keep results short.'),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     guarded(async (args) => {
-      const content = await requireBridge().request<PageContent>('read_page', { page: args.page, formatting: args.formatting }, timeout);
+      const content = await requireBridge().request<PageContent>('read_page', { page: args.page, formatting: args.formatting }, timeout, designOf(args.designId));
       return { content: [json(content)] };
     }),
   );
@@ -246,12 +300,14 @@ export function registerEditorTools(server: McpServer, deps: ToolDeps) {
     {
       title: 'Edit page',
       description:
-        'Edits a page of the design open in the connected Canva editor with a batch of operations: change or format text, move/rotate/fade, recolor fills and outlines, ' +
+        'Edits a page of a design open in a connected Canva editor with a batch of operations: change or format text, move/rotate/fade, recolor fills and outlines, ' +
         'set the background, reorder, delete, group/ungroup, and insert text, rectangles, shapes, images or embeds. ' +
         `Address elements by the path from ${n('read-page')} and pass its key. Paths refer to the page as it was before this batch, so elements inserted here can't be targeted until the next read. ` +
         'The batch is all-or-nothing: if any operation fails, nothing is saved. Use dryRun to check a batch first. ' +
-        'Changes appear in the user\'s editor immediately and can be undone there with Ctrl+Z. Locked elements and pages can\'t be edited.',
+        'Changes appear in the user\'s editor immediately and can be undone there with Ctrl+Z. Locked elements and pages can\'t be edited. ' +
+        `With several designs open, pass designId; to edit several designs at the same time, use ${n('edit-designs')}.`,
       inputSchema: {
+        designId: designParam,
         page: z.number().int().min(1).optional().describe('1-based page number. Omit for the page open in the editor.'),
         operations: z.array(operation).min(1).max(100),
         dryRun: z.boolean().optional().describe('Apply the operations in a scratch session and return the result without saving.'),
@@ -259,30 +315,72 @@ export function registerEditorTools(server: McpServer, deps: ToolDeps) {
       annotations: { destructiveHint: true, openWorldHint: false },
     },
     guarded(async (args) => {
-      const operations = await Promise.all(args.operations.map(resolveImage));
-      // Uploads happen before the page opens and can take a while each.
-      const uploads = operations.filter((o) => o.op === 'insert_image').length;
-      const result = await requireBridge()
-        .request<EditPageResult>('edit_page', { ...args, operations }, Math.max(timeout, 45_000 + (args.dryRun ? 0 : uploads * 30_000)))
-        .catch((err) => {
-          // Bridge apps built before the fix save while the page is still open, which Canva refuses.
-          if (/a page is open/i.test(errorMessage(err))) {
-            throw new Error(
-              `${errorMessage(err)} The bridge app running in Canva is an old build that can only save the page on screen. ` +
-                'If it is an uploaded bundle (it connects over wss://), upload bridge-app/dist/app.js again in the Developer Portal; with a Development URL, reload the app panel. ' +
-                'Until then, leave out page to edit the page open in the editor.',
-            );
-          }
-          throw err;
-        });
-      // Apps built before insert_image skip operations they don't know without a word.
-      if (result.applied.some((a) => a.op === 'insert_image' && !a.detail)) {
-        throw new Error(
-          'The bridge app running in Canva is an old build without insert_image, so no image was placed (other operations in the batch were saved). ' +
-            'Upload bridge-app/dist/app.js again in the Developer Portal (or reload the panel when using the Development URL), reload the Canva tab, and reopen the app.',
-        );
-      }
+      const result = await editPage(requireBridge(), args, designOf(args.designId));
       return { content: [json(result)] };
+    }),
+  );
+
+  server.registerTool(
+    n('edit-designs'),
+    {
+      title: 'Edit several designs',
+      description:
+        `Runs ${n('edit-page')} batches on several designs at the same time, each open in its own connected editor (browser tab with the bridge app). ` +
+        `Takes up to ${MAX_DESIGN_EDITS} edits of { designId, page?, operations, dryRun? }; operations are the same as for ${n('edit-page')}. ` +
+        'Edits for different designs run in parallel; edits for the same design run one after another in the order given. ' +
+        'Each edit is all-or-nothing on its own, but one failing edit does not stop or undo the others. ' +
+        'Returns, per edit in input order: ok, designId, title, time taken (ms), and the edit-page result (applied operations and the page after the edits) or the error.',
+      inputSchema: {
+        edits: z
+          .array(
+            z.strictObject({
+              designId: z.string().min(1).describe('The design to edit: its ID or canva.com design link. It must be open in a connected editor.'),
+              page: z.number().int().min(1).optional().describe('1-based page number. Omit for the page open in that editor.'),
+              operations: z.array(operation).min(1).max(100),
+              dryRun: z.boolean().optional().describe('Apply the operations in a scratch session and return the result without saving.'),
+            }),
+          )
+          .min(1)
+          .max(MAX_DESIGN_EDITS),
+      },
+      annotations: { destructiveHint: true, openWorldHint: false },
+    },
+    guarded(async (args) => {
+      const b = requireBridge();
+      const startedAt = Date.now();
+      const titles = new Map<string, string | undefined>();
+      const status = await b.status().catch(() => undefined);
+      if (status && status.mode !== 'unavailable') for (const a of status.apps) if (a.designId) titles.set(a.designId, a.designTitle);
+
+      type Outcome = { index: number; designId: string; title?: string; ok: boolean; ms: number; result?: EditPageResult; error?: string };
+      const outcomes: Outcome[] = new Array(args.edits.length);
+      const chains = new Map<string, number[]>();
+      args.edits.forEach((edit, i) => {
+        let id: string;
+        try {
+          id = parseDesignId(edit.designId);
+        } catch (err) {
+          outcomes[i] = { index: i + 1, designId: edit.designId, ok: false, ms: 0, error: errorMessage(err) };
+          return;
+        }
+        chains.set(id, [...(chains.get(id) ?? []), i]);
+      });
+      await Promise.all(
+        [...chains].map(async ([id, indexes]) => {
+          for (const i of indexes) {
+            const started = Date.now();
+            try {
+              const result = await editPage(b, args.edits[i], id);
+              outcomes[i] = { index: i + 1, designId: id, title: titles.get(id), ok: true, ms: Date.now() - started, result };
+            } catch (err) {
+              outcomes[i] = { index: i + 1, designId: id, title: titles.get(id), ok: false, ms: Date.now() - started, error: errorMessage(err) };
+            }
+          }
+        }),
+      );
+      const failed = outcomes.filter((o) => !o.ok).length;
+      const summary = { ok: outcomes.length - failed, failed, designs: chains.size, ms: Date.now() - startedAt, results: outcomes };
+      return { isError: failed === outcomes.length ? true : undefined, content: [json(summary)] };
     }),
   );
 }

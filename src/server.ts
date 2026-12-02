@@ -33,6 +33,7 @@ OUTPUT: ${n('get-export-formats')}, ${n('export-design')} (set download: true to
 EDIT INSIDE A DESIGN (needs the design open in Chrome/Edge with the "canva-mcp bridge" app open): ${n('editor-status')} -> ${n('read-page')} -> ${n('edit-page')}.
   Change text, formatting, colors, position, rotation, background, order; insert text, rectangles, shapes; delete; group. Existing elements can't be resized (Canva API limit).
   Batches are all-or-nothing and undoable in the editor.
+  Several designs open at once (one browser tab each): pass designId to pick one; ${n('edit-designs')} edits several designs in parallel.
 COLLABORATE: ${n('comment-on-design')}, ${n('reply-to-comment')}, ${n('get-comment-thread')}, ${n('list-replies')}.
 
 IDS: design links look like https://www.canva.com/design/<designId>/<token>/edit; tools accept the link or the bare ID. Expand canva.link short links with ${n('resolve-shortlink')}.

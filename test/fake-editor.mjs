@@ -87,7 +87,8 @@ function materialize(state) {
   }
 }
 
-export function createFakeEditor() {
+/** `design` sets what get_context reports, so tests can open several designs at once. */
+export function createFakeEditor(design = { id: 'DAFAKE123', title: 'Launch deck' }) {
   let syncs = 0;
   const page1 = {
     type: 'absolute',
@@ -166,8 +167,8 @@ export function createFakeEditor() {
         sync,
       });
     },
-    getDesignMetadata: async () => ({ title: 'Launch deck', durationInSeconds: 0, pageMetadata: pages.map((p) => ({ type: 'absolute', id: p.id, dimensions: p.dimensions })) }),
-    getDesignToken: async () => ({ token: `h.${Buffer.from(JSON.stringify({ designId: 'DAFAKE123', aud: 'app' })).toString('base64url')}.sig` }),
+    getDesignMetadata: async () => ({ title: design.title, durationInSeconds: 0, pageMetadata: pages.map((p) => ({ type: 'absolute', id: p.id, dimensions: p.dimensions })) }),
+    getDesignToken: async () => ({ token: `h.${Buffer.from(JSON.stringify({ designId: design.id, aud: 'app' })).toString('base64url')}.sig` }),
     upload,
   };
   return { sdk, pages, syncs: () => syncs, uploads };
